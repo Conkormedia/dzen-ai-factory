@@ -31,6 +31,7 @@ log = logging.getLogger(__name__)
 
 BASE = "https://dzen.ru"
 EDITOR = f"{BASE}/profile/editor"
+CSRF_MAX_AGE_S = 6 * 3600
 PUBLISHER_RE = re.compile(r"/profile/editor/id/([0-9a-f]{24})")
 
 
@@ -65,6 +66,10 @@ class NoChannel(DzenError):
     pass
 
 
+class CsrfStale(DzenError):
+    """Dzen keeps rejecting the csrf token even right after a refresh."""
+
+
 class DraftUnavailable(DzenError):
     """The editor didn't render the draft - usually it was deleted or
     published by hand since the last attempt. Callers reusing a stored draft
@@ -83,6 +88,7 @@ class DzenClient:
         self._ctx: Any = None
         self._page: Any = None
         self._csrf: str = ""
+        self._csrf_at: float = 0.0
         self.captured_headers: dict[str, str] = {}
         self.publisher_id: str = settings.dzen_publisher_id
 
@@ -147,8 +153,9 @@ class DzenClient:
                 lname = name.lower()
                 if lname in ("x-csrf-token", "x-fp-token", "x-yandex-uid"):
                     self.captured_headers[lname] = value
-                    if lname == "x-csrf-token":
+                    if lname == "x-csrf-token" and value != self._csrf:
                         self._csrf = value
+                        self._csrf_at = time.time()
 
     # --------------------------------------------------------------- session
     def goto(self, url: str, wait_ms: int = 2500) -> str:
@@ -274,6 +281,13 @@ class DzenClient:
                                             "form": form_b64})
 
     def _headers(self, referer: str | None = None) -> dict[str, str]:
+        if self._csrf and time.time() - self._csrf_at > CSRF_MAX_AGE_S:
+            # Dzen's token lives ~24 h and an expired one is answered with a 400,
+            # not 401/403: refresh well before that instead of waiting to fail.
+            try:
+                self.refresh_csrf()
+            except Exception:  # noqa: BLE001 - keep the old one, api() retries on rejection
+                log.warning("proactive csrf refresh failed", exc_info=True)
         h = {"Accept": "application/json", "X-Csrf-Token": self._csrf or self.csrf(),
              "Referer": referer or f"{EDITOR}/id/{self.publisher_id}"}
         fp = self.captured_headers.get("x-fp-token")
@@ -289,10 +303,12 @@ class DzenClient:
         status, text = int(resp["status"]), str(resp["text"])
         if "captcha" in text.lower()[:3000] or "showcaptcha" in text[:3000]:
             raise CaptchaRequired(f"captcha on {path}")
-        if status in (401, 403) and retry_csrf:
-            self._csrf = ""
-            self.csrf()
+        csrf_rejected = status == 400 and "invalid-csrf" in text[:2000]
+        if (status in (401, 403) or csrf_rejected) and retry_csrf:
+            self.refresh_csrf()
             return self.api(method, path, body=body, referer=referer, form_b64=form_b64, retry_csrf=False)
+        if csrf_rejected:
+            raise CsrfStale(f"csrf token rejected after refresh on {path}")
         if status in (401, 403):
             raise SessionExpired(f"{status} on {path}: {text[:200]}")
         if status >= 400:
@@ -318,7 +334,30 @@ class DzenClient:
         if not token:
             raise DzenError(f"csrf-token payload: {resp['text'][:200]}")
         self._csrf = token
+        self._csrf_at = time.time()
         return token
+
+    def refresh_csrf(self) -> str:
+        old = self._csrf
+        self._csrf = ""
+        try:
+            return self.csrf()
+        except DzenError as exc:
+            log.warning("csrf endpoint failed (%s); taking the token from a fresh editor tab", exc)
+        page = self._ctx.new_page()
+        try:
+            page.on("request", self._capture)
+            page.goto(f"{EDITOR}/id/{self.publisher_id}" if self.publisher_id else f"{BASE}/",
+                      wait_until="domcontentloaded")
+            page.wait_for_timeout(6000)
+        finally:
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if not self._csrf or self._csrf == old:
+            raise SessionExpired("could not obtain a fresh csrf token")
+        return self._csrf
 
     # ------------------------------------------------------------ publishing
     def create_draft(self, publisher_id: str, publication_type: str = "article") -> str:

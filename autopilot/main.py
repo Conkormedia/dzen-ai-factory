@@ -17,7 +17,7 @@ from . import topics as topics_mod
 from . import writer
 from .config import Settings, settings as default_settings
 from .db import Database
-from .dzen_client import (AlreadyPublished, CaptchaRequired, DzenClient, NoChannel, SessionExpired,
+from .dzen_client import (AlreadyPublished, CaptchaRequired, CsrfStale, DzenClient, NoChannel, SessionExpired,
                           publish_full_article)
 from .llm import LLM, LLMError
 from .news_sources import fetch_recent_news
@@ -35,6 +35,7 @@ DRAFT_SWEEP_IDLE_SECONDS = 1800
 REVIEW_CHECK_SECONDS = 600
 KNOWLEDGE_MAX_AGE_DAYS = 14
 STATS_REFRESH_SECONDS = 3600
+CSRF_ALERT_KEY = "dzen_csrf_alert_at"
 
 
 def seed_projects(db: Database, settings: Settings) -> None:
@@ -397,8 +398,20 @@ def run_forever(settings: Settings, db: Database, tg: Telegram, llm: LLM, publis
                 # touches the page, and at most one article is submitted per tick.
                 try:
                     gate_blocks = publish_queue.resolve_pending(db, client, tg, publisher_id, portal)
+                    if db.get_setting(CSRF_ALERT_KEY, ""):
+                        db.set_setting(CSRF_ALERT_KEY, "")
+                        log.info("Dzen accepts the csrf token again")
+                        tg.safe_send("✅ Дзен снова принимает запросы, автопилот продолжает.")
                 except (SessionExpired, NoChannel):
                     raise
+                except CsrfStale as exc:
+                    # One Telegram message per incident, not one every tick.
+                    if not db.get_setting(CSRF_ALERT_KEY, ""):
+                        db.set_setting(CSRF_ALERT_KEY, str(int(time.time())))
+                        log.warning("Dzen rejects the csrf token even after a refresh: %s", exc)
+                        tg.safe_send("🔐 Дзен не принимает запросы даже после обновления токена — "
+                                     "похоже, нужен вход в Дзен.\n" + portal.message())
+                    gate_blocks = publish_queue.gate_get(db) is not None
                 except Exception:  # noqa: BLE001
                     log.exception("pending publication check failed")
                     gate_blocks = publish_queue.gate_get(db) is not None
